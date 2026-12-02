@@ -16,7 +16,7 @@
 //!   capability: the dry run of `urn:nl:sparql:check` (and so of every drafting attempt in
 //!   `urn:nl:sparql`), the probes of an empty preview, and the grounding's fixed queries. Those
 //!   doors run each evaluation within the store's time budget (store 0.2.8, ledger #964): the
-//!   budget the caller's capability chooses, answered with a typed `Timeout` at it.
+//!   budget the caller's capability chooses, answered with a typed `OverBudget` at it.
 //! - **The timeout arrives as a VALUE**: the check lists it as an error of the draft ("the dry
 //!   run failed: …"), so a drafting attempt that timed out is fed back to the model like any
 //!   other finding, and a refusal is not what the caller is answered with.
@@ -108,8 +108,8 @@ fn a_pathological_draft_is_answered_at_the_stores_budget_as_a_check_error() {
     assert!(
         c.errors
             .iter()
-            .any(|e| e.starts_with("the dry run failed: timeout: ") && timed_out(e)),
-        "the dry run must be stopped by the store's budget, typed as a timeout: {:#?}",
+            .any(|e| e.starts_with("the dry run failed: over budget: ") && timed_out(e)),
+        "the dry run must be stopped by the store's budget, typed as over budget: {:#?}",
         c.errors
     );
     assert!(c.preview.is_none(), "{c:#?}");
