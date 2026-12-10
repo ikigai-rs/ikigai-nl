@@ -63,6 +63,10 @@ ikigai-script = "0.7.0"
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom = { version = "0.3.4", features = ["wasm_js"] }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# oxrdf 0.3.6 uses rand 0.10, which pulls getrandom 0.4 and needs wasm_js on wasm32-unknown-unknown.
+getrandom04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }
+
 [features]
 # TEST-ONLY, and it reaches only a DEV-dependency: the library has no oxigraph in it at all
 # (`cargo tree -e normal -i oxigraph` is empty), so turning it on gives a consumer nothing.
