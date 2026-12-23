@@ -579,7 +579,10 @@ async fn preview(
     let probed: Vec<&Probe> = patterns.iter().take(MAX_PROBES).collect();
     let requests = probed
         .iter()
-        .map(|p| request_for(&p.query(rows), Form::Select, SPARQL_JSON))
+        .map(|p| {
+            let query = p.query(&bound.text, rows).map_err(|e| detail(&e))?;
+            request_for(&query, Form::Select, SPARQL_JSON)
+        })
         .collect::<std::result::Result<Vec<_>, String>>()?;
     let mut unmatched = Vec::new();
     for (probe, result) in probed.iter().zip(inv.fan_out(requests).await) {
@@ -705,8 +708,11 @@ impl Probe {
         }
     }
 
-    /// `SELECT * WHERE { [GRAPH g] { pattern } } LIMIT rows`, serialized by spargebra.
-    fn query(&self, rows: usize) -> String {
+    /// `SELECT * WHERE { [GRAPH g] { pattern } } LIMIT rows`, printed by the script host's
+    /// own printer, on a stack sized by `source`, the text the probe was read from. A probe
+    /// is one triple pattern or path, never a FILTER, but it is printed the same way as the
+    /// dry run so no text here comes from spargebra's printer (ledger #5238).
+    fn query(&self, source: &str, rows: usize) -> Result<String> {
         let inner = match &self.graph {
             Some(name) => GraphPattern::Graph {
                 name: name.clone(),
@@ -714,16 +720,29 @@ impl Probe {
             },
             None => self.pattern.clone(),
         };
-        Query::Select {
+        // `SELECT *` as the parser reads it: a projection of the in-scope variables, sorted.
+        // Without it the printed `SELECT *` would read back as another algebra, and the
+        // printer, which compares the two, would refuse every probe.
+        let mut variables = Vec::new();
+        inner.on_in_scope_variable(|v| {
+            if !variables.contains(v) {
+                variables.push(v.clone());
+            }
+        });
+        variables.sort();
+        let query = Query::Select {
             dataset: None,
             pattern: GraphPattern::Slice {
-                inner: Box::new(inner),
+                inner: Box::new(GraphPattern::Project {
+                    inner: Box::new(inner),
+                    variables,
+                }),
                 start: 0,
                 length: Some(rows.max(1)),
             },
             base_iri: None,
-        }
-        .to_string()
+        };
+        limits::on_sparql_stack(source, || script_sparql::print_query(&query))
     }
 }
 
@@ -748,7 +767,10 @@ struct Bindings {
 }
 
 /// `text` (a bound query with no dataset clauses) under `LIMIT rows`: an existing smaller
-/// limit stands. Rewritten in the algebra and serialized by spargebra, as the binding was.
+/// limit stands. Rewritten in the algebra and printed by the script host's own printer, as
+/// the binding was: spargebra's `to_string` drops the braces of some nested groups and the
+/// parentheses of some arithmetic, so its text can be another query (ledger #5238). When no
+/// text means exactly this query, the refusal is the answer and nothing is run.
 fn limited(text: &str, rows: usize) -> Result<String> {
     limits::check_sparql(text, "content")?;
     limits::on_sparql_stack(text, || {
@@ -776,7 +798,7 @@ fn limited(text: &str, rows: usize) -> Result<String> {
             }
             Query::Ask { .. } => {}
         }
-        Ok(query.to_string())
+        script_sparql::print_query(&query)
     })
 }
 
@@ -1093,5 +1115,130 @@ impl Endpoint for CheckEndpoint {
                     .output(PLAIN)
                     .output(JSON),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The dry run's own printing, below the script host's binding (ledger #5238). The
+    //! binding in ikigai-script 0.7.2 already prints faithfully, so an end-to-end check
+    //! (`tests/sparql.rs`) would not notice `limited` going back to spargebra's printer for
+    //! arithmetic; these feed `limited` the author's text directly.
+    use super::*;
+    use oxigraph::sparql::{QueryResults, SparqlEvaluator};
+    use oxigraph::store::Store;
+
+    /// The answer `query` gives over an empty store, one row per solution, in N-Triples.
+    fn answer_of(query: &str) -> Vec<Vec<String>> {
+        let store = Store::new().unwrap();
+        let QueryResults::Solutions(solutions) = SparqlEvaluator::new()
+            .parse_query(query)
+            .unwrap()
+            .on_store(&store)
+            .execute()
+            .unwrap()
+        else {
+            panic!("a SELECT answers solutions")
+        };
+        let vars = solutions.variables().to_vec();
+        solutions
+            .map(|s| {
+                let s = s.unwrap();
+                vars.iter()
+                    .map(|v| s.get(v).map(ToString::to_string).unwrap_or_default())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// `limited(text)` gives the author's answer, and spargebra's printer would not have.
+    fn keeps_the_authors_answer(text: &str) -> Vec<Vec<String>> {
+        let written = answer_of(text);
+        let spargebra = SparqlParser::new().parse_query(text).unwrap().to_string();
+        assert_ne!(answer_of(&spargebra), written, "the control: {spargebra}");
+        let limited = limited(text, 5).unwrap();
+        assert!(limited.ends_with("LIMIT 5"), "{limited}");
+        assert_eq!(
+            answer_of(&limited),
+            written,
+            "{text}\nprinted as\n{limited}"
+        );
+        written
+    }
+
+    const SEVEN: &str = "\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    const FIVE: &str = "\"5\"^^<http://www.w3.org/2001/XMLSchema#decimal>";
+
+    #[test]
+    fn the_dry_run_keeps_a_nested_groups_filter() {
+        let rows = keeps_the_authors_answer(
+            "SELECT ?s ?x WHERE { { VALUES ?s { 1 } FILTER(!BOUND(?x)) } VALUES ?x { 2 } }",
+        );
+        assert_eq!(rows.len(), 1, "{rows:?}");
+    }
+
+    #[test]
+    fn the_dry_run_keeps_a_nested_subtraction() {
+        let rows = keeps_the_authors_answer(
+            "SELECT ?r WHERE { VALUES ?v { 4 } BIND(10 - (?v - 1) AS ?r) }",
+        );
+        assert_eq!(rows, vec![vec![SEVEN.to_string()]]);
+    }
+
+    #[test]
+    fn the_dry_run_keeps_a_grouped_sum() {
+        let rows = keeps_the_authors_answer(
+            "SELECT ?r WHERE { VALUES (?v ?w) { (4 6) } BIND((?v + ?w) / 2 AS ?r) }",
+        );
+        assert_eq!(rows, vec![vec![FIVE.to_string()]]);
+    }
+
+    /// Item step 6: a probe cannot carry a FILTER. `Probe::walk` keeps only triple patterns
+    /// and paths, and goes through a FILTER (and BIND, OPTIONAL, MINUS) to the pattern under
+    /// it, so a nested FILTER's meaning never reaches a probe; there is nothing for its
+    /// printing to lose. What a probe is printed as reads back as that probe exactly.
+    #[test]
+    fn a_probe_never_carries_a_filter_and_prints_as_itself() {
+        let text = "SELECT ?item ?x WHERE { \
+              { GRAPH <urn:example:ledger> { ?item <http://purl.org/dc/terms/title> ?t } \
+                FILTER(!BOUND(?x)) } \
+              VALUES ?x { 2 } \
+              BIND(10 - (?x - 1) AS ?r) \
+              OPTIONAL { ?item <urn:example:p>+ ?o FILTER(?o != 1) } \
+            }";
+        let probes = Probe::all(text);
+        assert_eq!(probes.len(), 1, "the OPTIONAL's right side is not probed");
+        for p in &probes {
+            assert!(
+                matches!(
+                    p.pattern,
+                    GraphPattern::Bgp { .. } | GraphPattern::Path { .. }
+                ),
+                "{:?}",
+                p.pattern
+            );
+            let printed = p.query(text, 5).unwrap();
+            assert!(!printed.contains("FILTER"), "{printed}");
+            let read_back = SparqlParser::new().parse_query(&printed).unwrap();
+            let Query::Select {
+                pattern: GraphPattern::Slice { inner, length, .. },
+                ..
+            } = read_back
+            else {
+                panic!("{printed}")
+            };
+            assert_eq!(length, Some(5));
+            let GraphPattern::Project { inner, .. } = *inner else {
+                panic!("{printed}")
+            };
+            assert_eq!(
+                *inner,
+                GraphPattern::Graph {
+                    name: p.graph.clone().unwrap(),
+                    inner: Box::new(p.pattern.clone()),
+                },
+                "{printed}"
+            );
+        }
     }
 }

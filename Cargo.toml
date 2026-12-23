@@ -52,8 +52,11 @@ spargebra = "0.4.7"
 # of them (`urn:cap:script:read:team-*`), and an exclusion takes a script back out, so an
 # exact match disagrees with the host both ways (ledger #1196). 0.3.0 is the TRUE floor:
 # namespace grants and `holds` arrived there (ledger #1174). 0.5.0 moves the
-# host onto core 0.3.x; 0.7.0 shares core 0.5.x with this crate.
-ikigai-script = "0.7.0"
+# host onto core 0.3.x; 0.7.0 shares core 0.5.x with this crate. 0.7.2 is the floor now:
+# `sparql::print_query`, the printer `bind` uses, writes a query back to text that means
+# exactly what it means, or refuses. The dry run's LIMIT and its probes print through it;
+# spargebra's own `to_string` drops nested braces and parentheses (ledger #5238).
+ikigai-script = "0.7.2"
 
 # oxrdf pulls getrandom 0.3 (through rand, for blank-node ids this crate never mints), and
 # getrandom refuses to compile for wasm32-unknown-unknown until a backend is named. The

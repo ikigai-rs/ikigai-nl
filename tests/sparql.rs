@@ -736,3 +736,131 @@ fn the_check_refuses_a_parameter_name_the_script_host_reserves() {
     );
     assert!(ikigai_script::sparql::RESERVED_PARAMETERS.contains(&"principal"));
 }
+
+/// The answer of `query` over the test store's triples, by oxigraph's own evaluator, one row
+/// per solution in the order the query gives and each term in N-Triples as a preview writes
+/// it: the control for what a draft means as written and what its printed text means.
+fn answer_of(query: &str) -> Vec<Vec<String>> {
+    use oxigraph::sparql::{QueryResults, SparqlEvaluator};
+    use oxigraph::store::Store;
+
+    let store = Store::new().unwrap();
+    SparqlEvaluator::new()
+        .parse_update(&seed())
+        .unwrap()
+        .on_store(&store)
+        .execute()
+        .unwrap();
+    let QueryResults::Solutions(solutions) = SparqlEvaluator::new()
+        .parse_query(query)
+        .unwrap()
+        .on_store(&store)
+        .execute()
+        .unwrap()
+    else {
+        panic!("a SELECT answers solutions")
+    };
+    let vars: Vec<_> = solutions.variables().to_vec();
+    solutions
+        .map(|s| {
+            let s = s.unwrap();
+            vars.iter()
+                .map(|v| s.get(v).map(ToString::to_string).unwrap_or_default())
+                .collect()
+        })
+        .collect()
+}
+
+/// The check of `content`, as `urn:nl:sparql:check` answers it in JSON.
+fn check_of(content: &str) -> ikigai_nl::Check {
+    let h = drafting_host(SpaceConfig::new(), &[]);
+    let rep = issue(
+        &h.kernel,
+        Verb::Source,
+        "urn:nl:sparql:check",
+        &[("content", content), ("as", "application/json")],
+        &writer(&[]),
+    )
+    .unwrap();
+    serde_json::from_slice(&rep.bytes).unwrap()
+}
+
+/// Asserts that the check previews exactly the author's answer to `query`, and that
+/// spargebra's own printer would have previewed another one.
+fn previews_the_drafts_own_answer(query: &str) -> Vec<Vec<String>> {
+    let written = answer_of(query);
+    let printed = spargebra::SparqlParser::new()
+        .parse_query(query)
+        .unwrap()
+        .to_string();
+    assert_ne!(
+        answer_of(&printed),
+        written,
+        "the control: spargebra's printing means another query: {printed}"
+    );
+
+    let c = check_of(query);
+    assert!(c.valid, "{c:#?}");
+    assert!(c.errors.is_empty(), "{c:#?}");
+    assert_eq!(c.preview.expect("a preview").rows, written, "{query}");
+    written
+}
+
+#[test]
+fn the_check_previews_a_nested_filter_group_as_the_author_wrote_it() {
+    // Ledger #5238: the dry run printed the algebra back to text with spargebra 0.4.9, which
+    // prints a group nested on the left of a join without its braces, so its FILTER became a
+    // FILTER of the whole pattern. In the group `?x` is unbound and the filter holds; over
+    // the whole pattern `?x` is 2 and it does not. The draft answers two rows; the check
+    // previewed none. Printed through ikigai-script's faithful printer, it previews both.
+    let query = format!(
+        "SELECT ?item ?x WHERE {{ \
+           {{ GRAPH <{LEDGER}> {{ ?item <{TITLE}> ?title }} FILTER(!BOUND(?x)) }} \
+           VALUES ?x {{ 2 }} \
+         }} ORDER BY ?item"
+    );
+    let rows = previews_the_drafts_own_answer(&query);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+
+    // The item's own shape, `{ { VALUES ?s { 1 } FILTER(!BOUND(?x)) } VALUES ?x { 2 } }`.
+    // A draft must read a graph to be previewed, so one triple of the ledger follows it.
+    let bare = format!(
+        "SELECT ?s ?x WHERE {{ \
+           {{ VALUES ?s {{ 1 }} FILTER(!BOUND(?x)) }} VALUES ?x {{ 2 }} \
+           GRAPH <{LEDGER}> {{ <urn:example:item:1> <{TITLE}> ?title }} }}"
+    );
+    let rows = previews_the_drafts_own_answer(&bare);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+}
+
+#[test]
+fn the_check_previews_a_nested_subtraction_as_the_author_wrote_it() {
+    // spargebra 0.4.9 prints `10 - (?v - 1)` as `10 - ?v - 1`: 5, where the author means 7.
+    let query = format!(
+        "SELECT ?item ?r WHERE {{ \
+           GRAPH <{LEDGER}> {{ ?item <{TITLE}> ?title }} \
+           VALUES ?v {{ 4 }} \
+           BIND(10 - (?v - 1) AS ?r) \
+         }} ORDER BY ?item"
+    );
+    let rows = previews_the_drafts_own_answer(&query);
+    let seven = "\"7\"^^<http://www.w3.org/2001/XMLSchema#integer>";
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|r| r[1] == seven), "{rows:?}");
+}
+
+#[test]
+fn the_check_previews_a_grouped_sum_as_the_author_wrote_it() {
+    // spargebra 0.4.9 prints `(?v + ?w) / 2` as `?v + ?w / 2`: 7, where the author means 5.
+    let query = format!(
+        "SELECT ?item ?r WHERE {{ \
+           GRAPH <{LEDGER}> {{ ?item <{TITLE}> ?title }} \
+           VALUES (?v ?w) {{ (4 6) }} \
+           BIND((?v + ?w) / 2 AS ?r) \
+         }} ORDER BY ?item"
+    );
+    let rows = previews_the_drafts_own_answer(&query);
+    let five = "\"5\"^^<http://www.w3.org/2001/XMLSchema#decimal>";
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|r| r[1] == five), "{rows:?}");
+}
