@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.8.1
+
 - A check (`urn:nl:sparql:check`, and every drafting's check) may now show a different
   answer for the same draft. The dry run used to print the draft back to text with
   spargebra 0.4.9, which drops the braces of a `{ }` group on the left of a join (so
