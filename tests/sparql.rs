@@ -736,3 +736,79 @@ fn the_check_refuses_a_parameter_name_the_script_host_reserves() {
     );
     assert!(ikigai_script::sparql::RESERVED_PARAMETERS.contains(&"principal"));
 }
+
+/// Rows of `query` over the test store's triples, by oxigraph's own evaluator: the control for
+/// what the drafted text and its printed form each mean.
+fn rows_of(query: &str) -> usize {
+    use oxigraph::sparql::{QueryResults, SparqlEvaluator};
+    use oxigraph::store::Store;
+
+    let store = Store::new().unwrap();
+    SparqlEvaluator::new()
+        .parse_update(&seed())
+        .unwrap()
+        .on_store(&store)
+        .execute()
+        .unwrap();
+    let QueryResults::Solutions(rows) = SparqlEvaluator::new()
+        .parse_query(query)
+        .unwrap()
+        .on_store(&store)
+        .execute()
+        .unwrap()
+    else {
+        panic!("a SELECT answers solutions")
+    };
+    rows.count()
+}
+
+#[test]
+fn the_check_never_previews_a_query_other_than_the_draft() {
+    // Ledger #5238: the dry run printed the algebra back to text (in ikigai-script's `bind`
+    // and in the check's own LIMIT), and spargebra 0.4.9 prints a group nested on the left
+    // of a join without its braces, so its FILTER became a FILTER of the whole pattern. In
+    // the group `?x` is unbound and the filter holds; over the whole pattern `?x` is 2 and
+    // it does not. The draft answers two rows; the check previewed none, as `valid`.
+    let query = format!(
+        "SELECT ?item ?x WHERE {{ \
+           {{ GRAPH <{LEDGER}> {{ ?item <{TITLE}> ?title }} FILTER(!BOUND(?x)) }} \
+           VALUES ?x {{ 2 }} \
+         }} ORDER BY ?item"
+    );
+    let printed = spargebra::SparqlParser::new()
+        .parse_query(&query)
+        .unwrap()
+        .to_string();
+    assert_eq!(rows_of(&query), 2, "the draft as written");
+    assert_eq!(rows_of(&printed), 0, "the draft as printed: {printed}");
+
+    let h = drafting_host(SpaceConfig::new(), &[]);
+    let check = |content: &str| -> ikigai_nl::Check {
+        let rep = issue(
+            &h.kernel,
+            Verb::Source,
+            "urn:nl:sparql:check",
+            &[("content", content), ("as", "application/json")],
+            &writer(&[]),
+        )
+        .unwrap();
+        serde_json::from_slice(&rep.bytes).unwrap()
+    };
+    let c = check(&query);
+    assert!(!c.valid, "{c:#?}");
+    assert_eq!(c.errors, vec![ikigai_nl::MISPRINTED.to_string()], "{c:#?}");
+    assert!(c.preview.is_none(), "{c:#?}");
+
+    // The same answer written without the nested group survives printing, and the check
+    // previews both rows.
+    let flat = format!(
+        "SELECT ?item ?x WHERE {{ \
+           GRAPH <{LEDGER}> {{ ?item <{TITLE}> ?title }} \
+           OPTIONAL {{ VALUES ?x {{ 2 }} }} \
+         }} ORDER BY ?item"
+    );
+    assert_eq!(rows_of(&flat), 2);
+    let c = check(&flat);
+    assert!(c.valid, "{c:#?}");
+    assert_eq!(c.preview.expect("a preview").rows.len(), 2);
+}

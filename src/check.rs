@@ -451,7 +451,14 @@ pub(crate) async fn check(
         }
     }
 
-    // 4. A dry run, only of a draft nothing above refused.
+    // 4. The text the host would run is this one. Both the host's binding and the dry run's
+    // LIMIT print the algebra back to text; a draft the printer changes would preview, save
+    // and run as another query, so it is refused here (ledger #5238).
+    if !limits::on_sparql_stack(text, || Ok(survives_printing(text)))? {
+        check.errors.push(MISPRINTED.to_string());
+    }
+
+    // 5. A dry run, only of a draft nothing above refused.
     if check.errors.is_empty() && rows > 0 {
         match preview(
             inv,
@@ -579,7 +586,10 @@ async fn preview(
     let probed: Vec<&Probe> = patterns.iter().take(MAX_PROBES).collect();
     let requests = probed
         .iter()
-        .map(|p| request_for(&p.query(rows), Form::Select, SPARQL_JSON))
+        .map(|p| {
+            let query = p.query(rows).map_err(|e| detail(&e))?;
+            request_for(&query, Form::Select, SPARQL_JSON)
+        })
         .collect::<std::result::Result<Vec<_>, String>>()?;
     let mut unmatched = Vec::new();
     for (probe, result) in probed.iter().zip(inv.fan_out(requests).await) {
@@ -705,8 +715,9 @@ impl Probe {
         }
     }
 
-    /// `SELECT * WHERE { [GRAPH g] { pattern } } LIMIT rows`, serialized by spargebra.
-    fn query(&self, rows: usize) -> String {
+    /// `SELECT * WHERE { [GRAPH g] { pattern } } LIMIT rows`, serialized by spargebra and
+    /// refused if that text would run another query.
+    fn query(&self, rows: usize) -> Result<String> {
         let inner = match &self.graph {
             Some(name) => GraphPattern::Graph {
                 name: name.clone(),
@@ -714,7 +725,7 @@ impl Probe {
             },
             None => self.pattern.clone(),
         };
-        Query::Select {
+        printed(&Query::Select {
             dataset: None,
             pattern: GraphPattern::Slice {
                 inner: Box::new(inner),
@@ -722,8 +733,7 @@ impl Probe {
                 length: Some(rows.max(1)),
             },
             base_iri: None,
-        }
-        .to_string()
+        })
     }
 }
 
@@ -776,8 +786,214 @@ fn limited(text: &str, rows: usize) -> Result<String> {
             }
             Query::Ask { .. } => {}
         }
-        Ok(query.to_string())
+        printed(&query)
     })
+}
+
+/// What a check says when spargebra's printer changes a query. The words a person and a
+/// repairing model are shown: what goes wrong, why, and what to write instead.
+pub const MISPRINTED: &str = "the script host would run a different query than this text: \
+    printed back to SPARQL (as the host stores and runs a query, by spargebra 0.4.9) it means \
+    something else, because a { group } on the left of a join loses its braces and a FILTER \
+    inside it then filters the whole pattern. Write the query without that nested group, for \
+    example by moving the FILTER to where it should apply";
+
+/// `query` as SPARQL text, only if spargebra 0.4.9 prints it with its groups intact.
+/// It prints a nested group on the left of a join without its braces, so a FILTER inside it
+/// becomes a FILTER of the whole pattern (ledger #5238): a text that would run a different
+/// query is refused, never run.
+fn printed(query: &Query) -> Result<String> {
+    let pattern = match query {
+        Query::Select { pattern, .. }
+        | Query::Construct { pattern, .. }
+        | Query::Describe { pattern, .. }
+        | Query::Ask { pattern, .. } => pattern,
+    };
+    if Braces::root(pattern) {
+        Ok(query.to_string())
+    } else {
+        Err(Error::InvalidArgument {
+            name: "content".to_string(),
+            detail: MISPRINTED.to_string(),
+        })
+    }
+}
+
+/// Whether spargebra 0.4.9's printer (`impl Display for GraphPattern`) keeps every group a
+/// pattern needs. It writes a join, OPTIONAL, MINUS, BIND, FILTER, VALUES and triples into
+/// the enclosing group with no braces, and braces the right of a join only when that right is
+/// an OPTIONAL, MINUS, BIND or FILTER. Read back, a group's FILTERs apply to the whole group
+/// and its OPTIONAL, MINUS and BIND to everything before them, so a pattern survives only if
+/// its unbraced parts are in exactly that order. Accepted here is what the parser itself
+/// produces from a group with no nested group in it; anything else is refused, including a
+/// few shapes that would print to an equivalent query.
+struct Braces;
+
+impl Braces {
+    /// A query's pattern, under its modifiers: what `SELECT ... WHERE { }` prints.
+    fn root(mut p: &GraphPattern) -> bool {
+        let mut projected: Vec<&spargebra::term::Variable> = Vec::new();
+        loop {
+            match p {
+                GraphPattern::OrderBy { inner, expression } => {
+                    if !expression.iter().all(|o| match o {
+                        OrderExpression::Asc(e) | OrderExpression::Desc(e) => Braces::expression(e),
+                    }) {
+                        return false;
+                    }
+                    p = inner;
+                }
+                GraphPattern::Project { inner, variables } if projected.is_empty() => {
+                    projected.extend(variables);
+                    p = inner;
+                }
+                GraphPattern::Distinct { inner }
+                | GraphPattern::Reduced { inner }
+                | GraphPattern::Slice { inner, .. } => p = inner,
+                GraphPattern::Extend {
+                    inner,
+                    variable,
+                    expression,
+                } if projected.contains(&variable) => {
+                    if !Braces::expression(expression) {
+                        return false;
+                    }
+                    p = inner;
+                }
+                _ => return Braces::group(p),
+            }
+        }
+    }
+
+    /// `p` as the whole of a `{ }`: its FILTERs may come last.
+    fn group(p: &GraphPattern) -> bool {
+        match p {
+            GraphPattern::Filter { expr, inner } => {
+                Braces::expression(expr) && Braces::group(inner)
+            }
+            _ => Braces::sequence(p),
+        }
+    }
+
+    /// `p` written unbraced into a group, after nothing or after a sequence of its own.
+    fn sequence(p: &GraphPattern) -> bool {
+        match p {
+            GraphPattern::Join { left, right } => {
+                Braces::sequence(left)
+                    && match right.as_ref() {
+                        GraphPattern::LeftJoin { .. }
+                        | GraphPattern::Minus { .. }
+                        | GraphPattern::Extend { .. }
+                        | GraphPattern::Filter { .. } => Braces::group(right),
+                        _ => Braces::plain(right),
+                    }
+            }
+            GraphPattern::LeftJoin {
+                left,
+                right,
+                expression,
+            } => {
+                Braces::sequence(left)
+                    && Braces::group(right)
+                    && expression.as_ref().is_none_or(Braces::expression)
+            }
+            GraphPattern::Minus { left, right } => Braces::sequence(left) && Braces::group(right),
+            GraphPattern::Extend {
+                inner, expression, ..
+            } => Braces::sequence(inner) && Braces::expression(expression),
+            // A FILTER written mid-group applies to the whole group when read back.
+            GraphPattern::Filter { .. } => false,
+            _ => Braces::plain(p),
+        }
+    }
+
+    /// `p` written unbraced after something else, joined to it: only what joins to anything
+    /// before it in any order (triples, VALUES, a join of those) or what prints its own braces.
+    fn plain(p: &GraphPattern) -> bool {
+        match p {
+            GraphPattern::Bgp { .. } | GraphPattern::Path { .. } | GraphPattern::Values { .. } => {
+                true
+            }
+            GraphPattern::Join { left, right } => Braces::plain(left) && Braces::plain(right),
+            GraphPattern::LeftJoin { .. }
+            | GraphPattern::Minus { .. }
+            | GraphPattern::Extend { .. }
+            | GraphPattern::Filter { .. } => false,
+            GraphPattern::Union { left, right } => Braces::group(left) && Braces::group(right),
+            GraphPattern::Graph { inner, .. } | GraphPattern::Service { inner, .. } => {
+                Braces::group(inner)
+            }
+            GraphPattern::Group {
+                inner, aggregates, ..
+            } => {
+                Braces::group(inner)
+                    && aggregates.iter().all(|(_, a)| match a {
+                        AggregateExpression::CountSolutions { .. } => true,
+                        AggregateExpression::FunctionCall { expr, .. } => Braces::expression(expr),
+                    })
+            }
+            // A subquery's modifiers: printed as `{ SELECT ... WHERE { } }`.
+            GraphPattern::Project { .. }
+            | GraphPattern::Distinct { .. }
+            | GraphPattern::Reduced { .. }
+            | GraphPattern::Slice { .. }
+            | GraphPattern::OrderBy { .. } => Braces::root(p),
+            // LATERAL (a feature a sibling's build may unify in) is refused by the analysis.
+            #[allow(unreachable_patterns)] // feature unification can add variants
+            _ => false,
+        }
+    }
+
+    /// The patterns in an expression's EXISTS, each printed as a `{ }`.
+    fn expression(e: &Expression) -> bool {
+        match e {
+            Expression::Exists(p) => Braces::group(p),
+            Expression::Or(a, b)
+            | Expression::And(a, b)
+            | Expression::Equal(a, b)
+            | Expression::SameTerm(a, b)
+            | Expression::Greater(a, b)
+            | Expression::GreaterOrEqual(a, b)
+            | Expression::Less(a, b)
+            | Expression::LessOrEqual(a, b)
+            | Expression::Add(a, b)
+            | Expression::Subtract(a, b)
+            | Expression::Multiply(a, b)
+            | Expression::Divide(a, b) => Braces::expression(a) && Braces::expression(b),
+            Expression::In(a, rest) => Braces::expression(a) && rest.iter().all(Braces::expression),
+            Expression::UnaryPlus(e) | Expression::UnaryMinus(e) | Expression::Not(e) => {
+                Braces::expression(e)
+            }
+            Expression::If(a, b, c) => {
+                Braces::expression(a) && Braces::expression(b) && Braces::expression(c)
+            }
+            Expression::Coalesce(args) | Expression::FunctionCall(_, args) => {
+                args.iter().all(Braces::expression)
+            }
+            Expression::NamedNode(_)
+            | Expression::Literal(_)
+            | Expression::Variable(_)
+            | Expression::Bound(_) => true,
+        }
+    }
+}
+
+/// Whether the draft's algebra survives spargebra's printer, with its dataset clauses dropped
+/// as the script host drops them. The host's `sparql::bind` (ikigai-script 0.7.0) prints the
+/// query it stores and runs, and substituting a parameter's value for its variable leaves
+/// the groups as they are, so a draft that survives here survives there. A text that does
+/// not parse as a query is the analysis's to refuse, not this.
+fn survives_printing(text: &str) -> bool {
+    let Ok(mut query) = SparqlParser::new().parse_query(text) else {
+        return true;
+    };
+    match &mut query {
+        Query::Select { dataset, .. }
+        | Query::Construct { dataset, .. }
+        | Query::Describe { dataset, .. }
+        | Query::Ask { dataset, .. } => *dataset = None,
+    }
+    printed(&query).is_ok()
 }
 
 /// The predicates and classes a query names in its WHERE patterns.
